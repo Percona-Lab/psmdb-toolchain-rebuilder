@@ -508,11 +508,15 @@ assemble_version_tree() {  # $1=chain (v4|v5)
   done
   [[ "$c" == v5 ]] && have python313-v5 && pkgs+=("$(prefix_of python313-v5)")
   echo "[assemble] ${c}: ${#pkgs[@]} packages -> ${vdir}"
+  # no vN/lib/clang, as upstream. bazel runs
+  # vN/bin/clang -no-canonical-prefixes, so a
+  # copy there becomes the resource dir and
+  # stdatomic.h is seen twice: atomic_bool breaks
   for pdir in "${pkgs[@]}"; do
-    ( cd "$pdir" && find . -mindepth 1 -type d -printf '%P\0' | \
+    ( cd "$pdir" && find . -mindepth 1 -path ./lib/clang -prune -o -type d -printf '%P\0' | \
         while IFS= read -r -d '' sub; do mkdir -p "${vdir}/${sub}"; done )
     # relative, so the tree survives extraction anywhere
-    ( cd "$pdir" && find . -mindepth 1 \( -type f -o -type l \) -printf '%P\0' | \
+    ( cd "$pdir" && find . -mindepth 1 -path ./lib/clang -prune -o \( -type f -o -type l \) -printf '%P\0' | \
         while IFS= read -r -d '' f; do ln -sfr "${pdir}/${f}" "${vdir}/${f}"; done )
   done
   # upstream ships these empty; kept for parity
@@ -547,6 +551,22 @@ smoke_test() {  # $1=chain
   # --version forces the load: v4 defers libicu
   LD_LIBRARY_PATH="$run_ld" "${v}/bin/clang" --version >/dev/null
   LD_LIBRARY_PATH="$run_ld" "${v}/bin/lldb"  --version >/dev/null
+
+  # clang the way bazel calls it
+  if [[ -e "${v}/lib/clang" ]]; then
+    echo "[smoke] ${c}: ${v}/lib/clang must not exist" >&2; return 1
+  fi
+  local llvm gcc cinc cxx
+  llvm="$(prefix_of "llvm-${c}")"; gcc="$(prefix_of "gcc-${c}")"
+  cinc="$(echo "${llvm}"/lib/clang/*/include)"
+  cxx="$(echo "${gcc}"/include/c++/*)"
+  printf '#include <stdatomic.h>\natomic_bool b;\nint main(void){atomic_store(&b,1);return !atomic_load(&b);}\n' > "${tmp}/atomic.c"
+  LD_LIBRARY_PATH="$run_ld" "${v}/bin/clang" -no-canonical-prefixes -std=c11 \
+    -isystem "$cinc" -c "${tmp}/atomic.c" -o "${tmp}/atomic.o"
+  printf '#include <mutex>\n#include <condition_variable>\nstd::mutex m; std::condition_variable cv;\nint main(){std::lock_guard<std::mutex> g(m);return 0;}\n' > "${tmp}/mutex.cpp"
+  LD_LIBRARY_PATH="$run_ld" "${v}/bin/clang++" -no-canonical-prefixes -nostdinc++ -std=c++20 \
+    -isystem "$cxx" -isystem "${cxx}/${MONGO_TRIPLE}" -isystem "${cxx}/backward" \
+    -isystem "$cinc" -c "${tmp}/mutex.cpp" -o "${tmp}/mutex.o"
 
   # python: interpreter plus extension modules
   LD_LIBRARY_PATH="$run_ld" "${v}/bin/python3" \
